@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from .config import Settings
-from .folder_finder import FolderIndex, select_attachments
+from .folder_finder import FolderIndex, has_confirmation, select_attachments
 from .license import LicenseFormatError, to_portal_license
 
 READY = "READY"
@@ -28,6 +28,7 @@ class Request:
     ud_code: str = ""
     folders: list[Path] = field(default_factory=list)  # all matching folders, used as one
     files: list[Path] = field(default_factory=list)
+    upload_names: list[str] = field(default_factory=list)  # name each file went up under, after filing
     status: str = READY
     message: str = ""
     attach_rule: str = ""
@@ -40,8 +41,9 @@ class Request:
 
 
 # Read the export and resolve each row into a Request (nothing is sent anywhere here).
+# `submissions` is every request filed before, grouped by key (report.load_submissions).
 # only_user restricts the plan to one person's rows — the guard that stops filing someone else's batches.
-def build_plan(excel_path: Path, settings: Settings, already_filed: set[str],
+def build_plan(excel_path: Path, settings: Settings, submissions: dict[str, list[dict]],
                only_user: str | None = None) -> list[Request]:
     cols = settings.columns
     df = pd.read_excel(excel_path, dtype=str).fillna("")
@@ -76,13 +78,13 @@ def build_plan(excel_path: Path, settings: Settings, already_filed: set[str],
             ud_code=row[cols["ud_code"]].strip(),
         )
         plan.append(req)
-        _validate(req, _index_for(decided_by, settings, indexes), seen, already_filed)
+        _validate(req, _index_for(decided_by, settings, indexes), seen, submissions)
     return plan
 
 
 # Fill in license/folder/files and mark the row READY, SKIPPED or NEEDS_ATTENTION
 def _validate(req: Request, index: FolderIndex | str,
-              seen: dict[str, int], already_filed: set[str]) -> None:
+              seen: dict[str, int], submissions: dict[str, list[dict]]) -> None:
     if not req.ud_code:  # no usage decision yet
         req.status, req.message = SKIPPED, "UD code is empty"
         return
@@ -94,28 +96,69 @@ def _validate(req: Request, index: FolderIndex | str,
     if req.mfg_date is None or req.expiry_date is None:
         req.status, req.message = NEEDS_ATTENTION, "missing MFG or expiry date"
         return
-    if req.key in already_filed:
-        req.status, req.message = SKIPPED, "already filed in a previous run"
-        return
     if req.key in seen:
         req.status, req.message = SKIPPED, f"duplicate of Excel row {seen[req.key]}"
         return
     seen[req.key] = req.excel_row
+    prior = submissions.get(req.key, [])
 
     if isinstance(index, str):  # the user's folder could not be scanned
-        req.status, req.message = NEEDS_ATTENTION, index
+        req.status, req.message = (SKIPPED, "already filed in a previous run") if prior \
+            else (NEEDS_ATTENTION, index)
         return
     match = index.find(req.batch, req.lot_created)
     if not match.folders:
+        if prior:  # no folder to look in, so the record is all there is to go on
+            req.status, req.message = SKIPPED, "already filed in a previous run"
+            return
         listed = "; ".join(str(c) for c in match.candidates)
         req.status = NEEDS_ATTENTION
         req.message = match.problem + (f" [{listed}]" if listed else "")
         return
     req.folders = match.folders
+
+    skip, note = _filed_before(req, prior)
+    if skip:
+        req.status, req.message = SKIPPED, skip
+        return
     choice = select_attachments(match.folders, req.batch)
     req.files, req.attach_rule = choice.files, choice.rule
     if choice.problem:
         req.status, req.message = NEEDS_ATTENTION, choice.problem
+    elif note:
+        req.message = note
+
+
+# Was this batch really filed already? The record alone is not enough: a batch number can come round
+# again on a new delivery with the same lot date, which makes a new row look like an old one. What marks
+# a batch as done is the confirmation screenshot this app saves into its folder after a real send, so a
+# folder without one holds a batch that still has to be filed.
+# Returns (reason to skip the row, note to show on a row that is filed anyway).
+def _filed_before(req: Request, prior: list[dict]) -> tuple[str, str]:
+    if not prior:
+        return "", ""
+    when = "; ".join(f"request {e.get('reference') or '?'} on {(e.get('submitted_at') or '?')[:10]}"
+                     for e in prior)
+    missing = [f for f in req.folders if not has_confirmation(f, req.batch)]
+    if not missing:
+        return f"already filed ({when}), confirmation screenshot is in the batch folder", ""
+    # A folder a previous run could not write the screenshot into explains itself, so it is no evidence
+    # either way: nothing is re-filed on the strength of a copy that is known to have failed. This is
+    # judged per folder, so one folder that refused a copy never blocks the others.
+    unexplained = [f for f in missing if not _copy_failed_for(f, prior)]
+    if not unexplained:
+        return (f"already filed ({when}); the confirmation screenshot could not be saved to "
+                + "; ".join(str(f) for f in missing) + " back then, so the folder cannot be used to check"), ""
+    return "", (f"a batch {req.batch} with this lot date was filed before ({when}), but "
+                + "; ".join(str(f) for f in unexplained) + " holds no confirmation screenshot — "
+                "treated as a new batch that still has to be filed")
+
+
+# Did a previous run file this batch from that folder and fail to copy the confirmation into it?
+def _copy_failed_for(folder: Path, prior: list[dict]) -> bool:
+    name = str(folder)
+    return any(name in (e.get("folders") or []) and "confirmation_folders" in e
+               and name not in e["confirmation_folders"] for e in prior)
 
 
 # Scan each user's personal folder once (root/<folder name>); a scan error is kept as a message

@@ -17,6 +17,7 @@ LOG_NAME = "Submitted requests.xlsx"
 LOG_COPY_NAME = "Submitted requests - updated copy.xlsx"  # written when the log is open in Excel
 LEGACY_LEDGER_NAME = "filed_ledger.csv"                   # older runs, still honoured for duplicates
 
+
 LOG_COLUMNS = {
     "submitted_at": "Submitted at", "reference": "MOH request number", "batch": "Batch",
     "product": "Product", "license": "License", "mfg_date": "MFG date", "expiry_date": "Expiry date",
@@ -27,26 +28,45 @@ LOG_COLUMNS = {
 
 # Keys of every request filed so far, so a re-run never files the same batch twice
 def load_ledger(results_dir: Path) -> set[str]:
-    keys = {e["key"] for e in _read_journal(results_dir)}
+    return set(load_submissions(results_dir))
+
+
+# Every request filed so far, grouped by key. The planner needs more than the key: which folders the
+# request's files came from, and whether its confirmation screenshot reached them — see planner._validate.
+def load_submissions(results_dir: Path) -> dict[str, list[dict]]:
+    by_key: dict[str, list[dict]] = {}
+    for entry in _read_journal(results_dir):
+        by_key.setdefault(entry["key"], []).append(entry)
     legacy = results_dir / LEGACY_LEDGER_NAME
-    if legacy.exists():
+    if legacy.exists():   # runs from before the journal: the key is all they recorded
         with legacy.open(encoding="utf-8-sig", newline="") as f:
-            keys |= {row["key"] for row in csv.DictReader(f)}
-    return keys
+            for row in csv.DictReader(f):
+                by_key.setdefault(row["key"], []).append(dict(row))
+    return by_key
 
 
 # Record one submitted request, then refresh the Excel log. Returns a note when the log could not be
 # updated (open in Excel) — the submission itself is always recorded.
 def record_submission(results_dir: Path, req: Request, excel_file: str, reference: str,
-                      screenshot: Path | None, filed_by: str) -> str:
+                      screenshot: Path | None, filed_by: str,
+                      confirmation_folders: list[Path] | None = None) -> str:
     results_dir.mkdir(parents=True, exist_ok=True)
     entry = {
         "key": req.key, "submitted_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
         "reference": reference, "batch": req.batch, "product": req.product, "license": req.license,
         "mfg_date": _iso(req.mfg_date), "expiry_date": _iso(req.expiry_date), "lot_created": _iso(req.lot_created),
-        "filed_by": filed_by, "excel_file": excel_file, "files": [p.name for p in req.files],
+        "filed_by": filed_by, "excel_file": excel_file,
+        # What the portal actually received: 'original.pdf -> 146-13-33189-00 1.pdf' where the name had
+        # to be changed to one the portal accepts
+        "files": req.upload_names or [p.name for p in req.files],
         "screenshot": str(screenshot or ""), "folders": [str(f) for f in req.folders],
     }
+    if confirmation_folders is not None:
+        # Folders the confirmation screenshot actually reached. A folder recorded above but missing here is
+        # one where the copy failed, which is why no screenshot is found there on the next run (see planner).
+        # The field is left out entirely when the caller does not know, so that 'unknown' is never read as
+        # 'the copy failed everywhere'.
+        entry["confirmation_folders"] = [str(f) for f in confirmation_folders]
     with (results_dir / JOURNAL_NAME).open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         f.flush()

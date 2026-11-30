@@ -1,4 +1,10 @@
-"""Browser automation of the MOH batch-release form (Playwright, your own logged-in session)."""
+"""Browser automation of the MOH batch-release form (Playwright, your own logged-in session).
+
+The portal moved to pharmaceuticalil.health.gov.il, so per request the app now:
+  logs in with ID number + year of birth (you type the code sent to your phone),
+  opens the 'אצווה' tab, picks the unit and 'אצווה לתכשיר רשום', presses 'להגשת הבקשה',
+  then walks the three steps of the wizard: batch details -> product details -> attachments + send.
+"""
 import json
 import re
 import shutil
@@ -11,26 +17,48 @@ from playwright.sync_api import BrowserContext, Locator, Page, sync_playwright
 
 from .config import Settings, UserProfile
 from .credentials import Login
+from .folder_finder import MOH_SUB_DIR, confirmation_name
 from .planner import Request
 from .report import record_submission
 
-# How each form element is found. Prefix 'label:' / 'text:' (contains) / 'exact:' / 'role:', else CSS/XPath.
-# These are first guesses from the form's Hebrew labels; override them under 'selectors' in config.yaml.
-DEFAULT_SELECTORS = {
-    "login_username": "input[name=username]",          # MOH login page (idpotp.health.gov.il)
-    "login_password": "input[name=password]",
-    "login_submit": "form#login button[type=submit]",
-    "registered_product_button": "exact:אצווה לתכשיר רשום",
-    "batch_number": "label:מספר אצווה",
-    "mfg_date": "label:תאריך ייצור אצווה",
-    "expiry_date": "label:תפוגת אצווה",
-    "license": "label:מספר רישום תכשיר",
-    "show_product_button": "text:הצג תכשיר",
-    "add_file_button": "text:הוסף קובץ",
-    "file_input": "input[type=file]",
-    "declaration_checkbox": "mat-checkbox",
-    "submit_button": "text:שלח בקשה",
+# How each element is found. Every entry is a list of candidates tried in order, so a tweak to one of
+# them still leaves the others. A candidate is a CSS/XPath selector, or is prefixed with
+# 'label:' / 'text:' (contains) / 'exact:' / 'button:' (by name) / 'role:<role>=<name>'.
+# Override any of them under 'selectors' in config.yaml (a single string is accepted there too).
+DEFAULT_SELECTORS: dict[str, list[str]] = {
+    # MOH identification page (identificationil.health.gov.il) — ID number + year of birth, then the
+    # code sent to the phone, which you type yourself.
+    "login_id": ['input[aria-label="תעודת זהות"]', "label:תעודת זהות"],
+    "login_birth_year": ['input[aria-label="שנת לידה"]', "label:שנת לידה"],
+    "login_submit": ["button:כניסה"],
+    # Portal home: the tab strip, the two dropdowns inside the tab, and the button that opens the form
+    "batch_tab": ["role:tab=אצווה", "exact:אצווה"],
+    "dropdown": ["mat-select", "[role=combobox]"],
+    "dropdown_option": ["mat-option", "[role=option]"],
+    "request_button": ["button:להגשת הבקשה", "text:להגשת הבקשה"],
+    # Step 1 — batch details
+    "batch_number": ["input[formcontrolname=batchNumber]", "label:מספר אצווה"],
+    "mfg_date": ["input[formcontrolname=batchDate]", "label:תאריך ייצור אצווה"],
+    "expiry_date": ["input[formcontrolname=batchExpirationDate]", "label:תפוגת אצווה"],
+    # Step 2 — product details (the portal fills the rest in after 'הצג תכשיר')
+    "license": ["input[formcontrolname=drugRegistrationNumber]", "label:מספר רישום תכשיר"],
+    "show_product_button": ["button:הצג תכשיר", "text:הצג תכשיר"],
+    # Step 3 — attachments, declaration, send
+    "add_file_button": ["button:בחר קובץ", "text:בחר קובץ", "text:הוסף קובץ"],
+    "file_input": ["input[type=file]"],
+    "declaration_checkbox": ["[formcontrolname=chkBoxDeclaration]", "mat-checkbox"],
+    "on_behalf_checkbox": ["[formcontrolname=onBehalfOfDeclaration]"],
+    "submit_button": ["button:שלח בקשה", "text:שלח בקשה"],
+    # Shared
+    "next_step_button": ["button:שלב הבא", "text:שלב הבא"],
+    "keep_alive_button": ["button:המשך פעילות"],
 }
+
+# The portal takes PDFs only, at most 15 MB each and 15 per request (read from its own uploader settings)
+UPLOAD_MAX_BYTES = 15 * 1024 * 1024
+UPLOAD_MAX_FILES = 15
+UPLOAD_SUFFIX = ".pdf"
+RENAMED_DIR = "renamed uploads"   # under results\, keeps the copy that went up under a new name
 
 # Watches the page for popups / dialogs the website shows (also ones that close again quickly) and hands
 # their text to Python. Runs in every page the browser opens, so it survives navigation.
@@ -39,7 +67,8 @@ POPUP_WATCH_JS = r"""(() => {
     window.__brPopupWatch = true;
     const SEL = '.swal2-popup, .swal-modal, [role=dialog], [role=alertdialog], mat-dialog-container, '
               + '.mat-mdc-dialog-container, .modal.show .modal-content, mat-snack-bar-container, '
-              + '.mat-mdc-snack-bar-container, .toast, .alert-danger, .ui-messages-error, .p-toast-message';
+              + '.mat-mdc-snack-bar-container, .toast, .alert-danger, .ui-messages-error, .p-toast-message, '
+              + '.mat-mdc-form-field-error, mat-error';
     const last = new WeakMap();
     const visible = e => e.checkVisibility ? e.checkVisibility({opacityProperty: true, visibilityProperty: true})
                                            : !!(e.offsetWidth || e.offsetHeight);
@@ -70,12 +99,19 @@ POPUP_WATCH_JS = r"""(() => {
 })();"""
 
 # Popup text that means something went wrong on the website
-SITE_ERROR_RE = re.compile(r"שגיאה|נכשל|לא ניתן|לא נמצא|תקלה|error|failed", re.IGNORECASE)
+SITE_ERROR_RE = re.compile(
+    r"שגיאה|נכשל|לא ניתן|לא נמצא|אינו קיים|אינם חוקיים|לא תקין|חובה ללחוץ|תקלה|error|failed", re.IGNORECASE)
+# The session-expiry prompt is not an error: it is answered by clicking 'המשך פעילות'
+KEEP_ALIVE_RE = re.compile(r"תוקף הדף עומד לפוג")
 SITE_LOG_NAME = "website_messages.log"
+
+# What the portal says when it has taken the request; without it nothing is reported as sent
+CONFIRMED_RE = re.compile(r"התקבלה\s+בקשה|הבקשה\s+התקבלה|התקבל\s+דיווח")
 
 FILLED = "FILLED (not sent)"
 FILED = "FILED"
 FAILED = "FAILED"
+NOT_CONFIRMED = "NOT CONFIRMED (check the portal)"
 DECLINED = "NOT SENT (you declined)"
 
 
@@ -98,10 +134,11 @@ class ConsolePrompts:
 
     def wait_for_login(self, retry: bool) -> None:
         if retry:
-            print("    Could not open the form yet (still logging in, or selectors need calibrating — see README).")
+            print("    Could not reach the 'אצווה' tab yet (still logging in, or selectors need "
+                  "calibrating — see README).")
         else:
-            print("\n>>> Log in in the browser window (password + 2FA).")
-        input(">>> Press Enter here once you see the submitted-batches list... ")
+            print("\n>>> Log in in the browser window: ID number + year of birth, then the code sent to your phone.")
+        input(">>> Press Enter here once the portal home page with its tabs is open... ")
 
     def confirm_send(self, req: Request) -> bool:
         return input(f">>> Send request for batch {req.batch} ({req.product})? [y/N] ").strip().lower() in ("y", "yes")
@@ -132,8 +169,9 @@ class Portal:
         self.settings = settings
         self.prompts: Prompts = prompts or ConsolePrompts()
         self.profile = profile    # who this run files for; every request must be theirs
-        self.login = login        # saved username/password to pre-fill (you still type the 2FA code)
-        self.selectors = {**DEFAULT_SELECTORS, **settings.selectors}
+        self.login = login        # saved ID + year of birth to pre-fill (you still type the phone code)
+        self.selectors = {**DEFAULT_SELECTORS, **_as_candidates(settings.selectors)}
+        self.upload_name_re = re.compile(settings.upload_name_pattern)
         self.shots_dir = settings.results_dir / "screenshots"
         self._pw = None
         self._browser = None
@@ -144,8 +182,8 @@ class Portal:
 
     def __enter__(self) -> "Portal":
         self._pw = sync_playwright().start()
-        # A fresh, cookie-less session every run: the MOH login gateway (idpotp) gets stuck on stale
-        # session cookies from an earlier run, and 2FA is needed each run anyway
+        # A fresh, cookie-less session every run: the MOH login gateway gets stuck on stale session
+        # cookies from an earlier run, and the code from the phone is needed each run anyway.
         # Maximized window and no fixed viewport, so the page always fits your screen (and its scaling)
         self._browser = self._pw.chromium.launch(
             channel=self.settings.browser_channel, headless=False, args=["--start-maximized"])
@@ -187,37 +225,52 @@ class Portal:
     # Stop this request if the website has shown an error popup since it started
     def _check_site_errors(self, step: str) -> None:
         self._page().wait_for_timeout(800)  # let a popup triggered by the last action appear
-        errors = [t for t in self.popups if SITE_ERROR_RE.search(t)]
+        errors = [t for t in self.popups if SITE_ERROR_RE.search(t) and not KEEP_ALIVE_RE.search(t)]
         if errors:
             raise SiteError(f"website error {step}: " + " | ".join(dict.fromkeys(errors)))
 
-    # Open the portal, pre-fill username + password if saved, and wait until you have entered the 2FA code.
-    # Then check the portal greeting names the person this run files for.
+    # The portal logs you out after a while and asks first; keep the session alive between requests
+    def _keep_session_alive(self) -> None:
+        button = self._first_visible("keep_alive_button", timeout_ms=0)
+        if button is None:
+            return
+        try:
+            button.click()
+        except Exception:
+            return
+        self.popups = [t for t in self.popups if not KEEP_ALIVE_RE.search(t)]
+
+    # Open the portal, pre-fill the ID number + year of birth if saved, and wait until you have entered
+    # the code sent to your phone. Then check the portal greeting names the person this run files for.
     def wait_for_login(self) -> None:
-        page = self._page()
-        page.goto(self.settings.portal_url)
+        self._page().goto(self.settings.portal_url)
         if self.login:
             self._prefill_login(self.login)
         retry = False
         while True:
             self.prompts.wait_for_login(retry)
-            if "qpbatchrelease" in page.url and "/batch-release" not in page.url:
-                page.goto(self.settings.portal_url)  # login sometimes lands on the site root
-            if self._open_form(timeout_ms=8000):
+            if self._home_ready(timeout_ms=8000):
                 self._verify_identity()
                 return
             retry = True
 
-    # Type the saved username and password on the MOH login page and press כניסה
+    # Type the saved ID number and year of birth on the MOH identification page and press כניסה.
+    # The code sent to the phone is typed by you on the screen after it.
     def _prefill_login(self, login: Login) -> None:
-        user_box = self._locate(self.selectors["login_username"]).first
-        try:
-            user_box.wait_for(state="visible", timeout=20000)
-        except Exception:
-            return  # login page did not appear (already logged in, or layout changed) — you log in by hand
-        user_box.fill(login.username)
-        self._locate(self.selectors["login_password"]).first.fill(login.password)
-        self._locate(self.selectors["login_submit"]).first.click()
+        id_box = self._first_visible("login_id", timeout_ms=20000)
+        if id_box is None:
+            return  # login page did not appear (already logged in, or layout changed) — log in by hand
+        id_box.fill(login.id_number)
+        year = self._first_visible("login_birth_year", timeout_ms=5000)
+        if year is not None:
+            year.fill(login.birth_year)
+        submit = self._first_visible("login_submit", timeout_ms=5000)
+        if submit is not None:
+            submit.click()
+
+    # Logged in and on the portal home page: the 'אצווה' tab is there to be clicked
+    def _home_ready(self, timeout_ms: int) -> bool:
+        return self._first_visible("batch_tab", timeout_ms) is not None
 
     # Guard: the portal says 'שלום, <name>' — it must be the selected person, so nobody files another's batches
     def _verify_identity(self) -> None:
@@ -241,44 +294,68 @@ class Portal:
         self.popups.clear()
         self._current = req
         try:
-            page.goto(self.settings.portal_url)
-            if not self._open_form(timeout_ms=20000):
-                raise RuntimeError("form did not load — session may have expired, log in again")
+            self._keep_session_alive()
+            self._open_form()
 
-            self._fill(self.selectors["batch_number"], req.batch)
-            self._fill_date(self.selectors["mfg_date"], req.mfg_date)
-            self._fill_date(self.selectors["expiry_date"], req.expiry_date)
-            self._fill(self.selectors["license"], req.license)
-            self._locate(self.selectors["show_product_button"]).first.click()
+            # Step 1 — batch details
+            self._fill("batch_number", req.batch)
+            self._fill_date("mfg_date", req.mfg_date)
+            self._fill_date("expiry_date", req.expiry_date)
+            self._check_site_errors("on the batch details step")
+            self._next_step("license", "batch details -> product details")
+
+            # Step 2 — product details: only the number is typed, the portal fills in the rest
+            self._fill("license", req.license)
+            self._click("show_product_button")
             page.wait_for_load_state("networkidle")
             self._check_site_errors("after 'הצג תכשיר' (product lookup)")
+            # The <input type=file> itself is hidden, so wait for the 'בחר קובץ' button instead
+            self._next_step("add_file_button", "product details -> attachments")
 
-            self._attach_files(req.files)
+            # Step 3 — attachments, declaration, send
+            self._attach_files(req)
             self._check_site_errors("while attaching files")
-            self._tick_declaration()
+            self._tick_declarations()
             self._check_site_errors("before sending")
             shot = self._screenshot(req, "filled")
 
             if mode == "dry-run":
-                req.status, req.message = FILLED, f"dry run, screenshot: {shot.name}"
+                req.status, req.message = FILLED, "; ".join(
+                    m for m in (f"dry run, screenshot: {shot.name}", _renamed_note(req)) if m)
                 return
             if mode == "confirm" and not self.prompts.confirm_send(req):
                 req.status, req.message = DECLINED, f"screenshot: {shot.name}"
                 return
 
             self.popups.clear()
-            self._locate(self.selectors["submit_button"]).first.click()
-            reference = self._wait_for_confirmation()
-            done = self._screenshot(req, "sent", full_page=False)  # viewport shot keeps the confirmation popup in view
-            if not reference and any(SITE_ERROR_RE.search(t) for t in self.popups):
+            reference, confirmed = self._send()
+            done = self._screenshot(req, "sent", full_page=False)  # viewport shot keeps the confirmation in view
+
+            # The portal said outright that it went wrong: that is a failure, and filing it again is safe
+            if not confirmed and any(SITE_ERROR_RE.search(t) for t in self.popups):
                 raise SiteError("website error after pressing send, and no request number was shown: "
                                 + " | ".join(dict.fromkeys(self.popups))
                                 + " - check in the portal whether the request was received")
-            saved = self._save_confirmation_to_folder(req, done, reference)
+            # Nothing is called 'Sent' on the strength of a screenshot alone: the portal has to have said
+            # so, either with its 'התקבלה בקשה...' confirmation or with a request number
+            if not confirmed:
+                said = " | ".join(dict.fromkeys(self.popups))
+                req.status = NOT_CONFIRMED
+                req.message = ("'שלח בקשה' was pressed, but the portal showed no confirmation and no request "
+                               "number. Check in the portal whether this batch arrived before filing it again"
+                               + (f" | website said: {said}" if said else "")
+                               + f" (screenshot: {done.name})")
+                return
+
+            saved, reached = self._save_confirmation_to_folders(req, done, reference)
             filed_by = self.profile.label if self.profile else ""
-            log_note = record_submission(self.settings.results_dir, req, excel_name, reference, done, filed_by)
+            log_note = record_submission(self.settings.results_dir, req, excel_name, reference, done,
+                                         filed_by, reached)
             req.status = FILED
-            req.message = "; ".join(m for m in (f"reference: {reference or '?'}", saved, log_note) if m)
+            req.message = "; ".join(m for m in (
+                f"reference: {reference}" if reference
+                else "sent and confirmed, but no request number could be read — see the screenshot",
+                saved, _renamed_note(req), log_note) if m)
         except Exception as exc:  # one bad row must not stop the whole batch
             shot = self._screenshot(req, "error")
             first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
@@ -293,11 +370,13 @@ class Portal:
     # Dump every input/button on the current page, used to calibrate the selectors
     def inspect_form(self, out_path: Path) -> Path:
         controls = self._page().evaluate("""() => [...document.querySelectorAll(
-            'input, textarea, select, button, [role=button], [role=checkbox], mat-select, label')].map(e => ({
+            'input, textarea, select, button, [role=button], [role=checkbox], [role=tab], [role=option], '
+            + 'mat-select, mat-option, mat-checkbox, label')].map(e => ({
                 tag: e.tagName.toLowerCase(), type: e.getAttribute('type'), id: e.id || null,
                 name: e.getAttribute('name'), formcontrolname: e.getAttribute('formcontrolname'),
                 placeholder: e.getAttribute('placeholder'), aria: e.getAttribute('aria-label'),
-                for: e.getAttribute('for'), text: (e.innerText || '').trim().slice(0, 80),
+                role: e.getAttribute('role'), for: e.getAttribute('for'),
+                text: (e.innerText || '').trim().slice(0, 80),
                 visible: !!(e.offsetWidth || e.offsetHeight)
             }))""")
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -308,7 +387,9 @@ class Portal:
         assert self.page is not None, "use Portal inside a 'with' block"
         return self.page
 
-    # Turn a selector spec from DEFAULT_SELECTORS/config into a Playwright locator
+    # ---- finding and driving elements -------------------------------------------------------------
+
+    # Turn one selector spec from DEFAULT_SELECTORS / config.yaml into a Playwright locator
     def _locate(self, spec: str) -> Locator:
         page = self._page()
         kind, _, value = spec.partition(":")
@@ -318,93 +399,267 @@ class Portal:
             return page.get_by_text(value, exact=False)
         if kind == "exact" and value:
             return page.get_by_text(value, exact=True)
+        if kind == "button" and value:
+            return page.get_by_role("button", name=value)
         if kind == "role" and value:
-            return page.get_by_role(value)  # type: ignore[arg-type]
+            role, _, name = value.partition("=")
+            return page.get_by_role(role, name=name) if name else page.get_by_role(role)  # type: ignore[arg-type]
         return page.locator(spec)
 
-    # After login the portal shows the submitted-batches list; the form opens from the
-    # 'אצווה לתכשיר רשום' button (not the 'תקנה 29' one next to it)
-    def _open_form(self, timeout_ms: int) -> bool:
-        if self._form_ready(timeout_ms=2000):
-            return True
-        button = self._locate(self.selectors["registered_product_button"]).first
-        try:
-            button.wait_for(state="visible", timeout=timeout_ms)
-            button.click()
-        except Exception:
-            return False
-        return self._form_ready(timeout_ms=timeout_ms)
+    # First element matching any candidate for `key` that is really on screen, or None once the time is up
+    def _first_visible(self, key: str, timeout_ms: int = 15000) -> Locator | None:
+        deadline = time.monotonic() + timeout_ms / 1000
+        while True:
+            for spec in self.selectors[key]:
+                hits = _visible(self._locate(spec))
+                if hits:
+                    return hits[0]
+            if time.monotonic() >= deadline:
+                return None
+            self._page().wait_for_timeout(250)
 
-    def _form_ready(self, timeout_ms: int) -> bool:
-        try:
-            self._locate(self.selectors["batch_number"]).first.wait_for(state="visible", timeout=timeout_ms)
-            return True
-        except Exception:
-            return False
+    def _require(self, key: str, timeout_ms: int = 15000) -> Locator:
+        hit = self._first_visible(key, timeout_ms)
+        if hit is None:
+            raise RuntimeError(f"could not find '{key}' on the page (tried {self.selectors[key]}) — the layout "
+                               "may have changed; run 'python run.py inspect' and set it in config.yaml")
+        return hit
 
-    def _fill(self, spec: str, value: str) -> None:
-        field = self._locate(spec).first
+    # Every on-screen element matching the first candidate for `key` that matches anything at all
+    def _locate_all(self, key: str) -> list[Locator]:
+        for spec in self.selectors[key]:
+            found = _visible(self._locate(spec))
+            if found:
+                return found
+        return []
+
+    # First candidate for `key` that matches anything at all, on screen or not (the file input is hidden)
+    def _any_locator(self, key: str) -> Locator | None:
+        for spec in self.selectors[key]:
+            found = self._locate(spec)
+            try:
+                if found.count() > 0:
+                    return found
+            except Exception:
+                continue
+        return None
+
+    def _click(self, key: str, timeout_ms: int = 15000) -> None:
+        button = self._require(key, timeout_ms)
+        button.scroll_into_view_if_needed()
+        button.click()
+
+    def _fill(self, key: str, value: str) -> None:
+        field = self._require(key)
         field.fill(value)
         field.press("Tab")
 
-    # Type the date as text in the portal's format, then close any date-picker popup
-    def _fill_date(self, spec: str, value: date | None) -> None:
+    # Type the date as text in the portal's format, then close the date-picker popup it opens
+    def _fill_date(self, key: str, value: date | None) -> None:
         assert value is not None
-        field = self._locate(spec).first
+        field = self._require(key)
         field.fill(value.strftime(self.settings.portal_date_format))
         field.press("Escape")
         field.press("Tab")
 
-    # The declaration is an Angular Material checkbox: the real <input> is hidden under the styled box,
-    # so click the box itself and confirm it really got ticked
-    def _tick_declaration(self) -> None:
-        box = self._locate(self.selectors["declaration_checkbox"]).last
-        box.scroll_into_view_if_needed()
-        tick = box.locator("input[type=checkbox]")
-        if not tick.is_checked():
-            box.locator("label").first.click()
-        if not tick.is_checked():
-            raise RuntimeError("declaration checkbox did not get ticked")
+    # Press 'שלב הבא' and wait until the next step's own field is on screen
+    def _next_step(self, expect_key: str, what: str) -> None:
+        self._click("next_step_button")
+        self._page().wait_for_load_state("networkidle")
+        if self._first_visible(expect_key, timeout_ms=15000) is None:
+            self._check_site_errors(f"after 'שלב הבא' ({what})")
+            raise RuntimeError(f"'שלב הבא' did not move on ({what}) — the step is probably still incomplete")
 
-    # Prefer the hidden <input type=file>; fall back to clicking 'add file' and answering the dialog
-    def _attach_files(self, files: list[Path]) -> None:
+    # ---- opening the form -------------------------------------------------------------------------
+
+    # The home page is tab-based. Open 'אצווה', choose the unit and 'אצווה לתכשיר רשום', then press
+    # 'להגשת הבקשה' and wait for the first step of the wizard.
+    def _open_form(self) -> None:
         page = self._page()
-        inputs = self._locate(self.selectors["file_input"])
-        for path in files:
-            if inputs.count() > 0:
-                inputs.last.set_input_files(str(path))
+        page.goto(self.settings.portal_url)
+        page.wait_for_load_state("networkidle")
+        self._click("batch_tab")
+        page.wait_for_timeout(500)
+        self._choose_option(self.settings.unit_option, "unit")
+        self._choose_option(self.settings.request_type_option, "kind of request")
+        self._click("request_button")
+        page.wait_for_load_state("networkidle")
+        if self._first_visible("batch_number", timeout_ms=20000) is None:
+            self._check_site_errors("after 'להגשת הבקשה'")
+            raise RuntimeError("the batch-details step did not open — session may have expired, log in again")
+
+    # Pick `wanted` in whichever of the tab's dropdowns offers it: each is opened in turn and closed again
+    # if it does not, so the two need not be told apart by their position.
+    def _choose_option(self, wanted: str, what: str) -> None:
+        page = self._page()
+        self._require("dropdown")           # wait for the tab's dropdowns to render
+        seen: list[str] = []
+        for box in self._locate_all("dropdown"):
+            try:
+                box.scroll_into_view_if_needed()
+                box.click()
+            except Exception:
+                continue
+            page.wait_for_timeout(400)
+            option, texts = self._matching_option(wanted)
+            seen += texts
+            if option is not None:
+                option.click()
+                page.wait_for_timeout(600)
+                return
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+        offered = ", ".join(dict.fromkeys(t for t in seen if t)) or "nothing"
+        raise RuntimeError(f"could not pick '{wanted}' as the {what}: the dropdowns offered {offered}")
+
+    # The open dropdown's option matching `wanted` (either contains the other), longest match wins
+    def _matching_option(self, wanted: str) -> tuple[Locator | None, list[str]]:
+        texts: list[str] = []
+        best: tuple[int, Locator | None] = (0, None)
+        target = _squash(wanted)
+        for option in self._locate_all("dropdown_option"):
+            try:
+                text = _squash(option.inner_text())
+            except Exception:
+                continue
+            texts.append(text)
+            if text and (target in text or text in target) and len(text) > best[0]:
+                best = (len(text), option)
+        return best[1], texts
+
+    # ---- attachments ------------------------------------------------------------------------------
+
+    # Upload this request's files. A file whose name the portal would reject goes up as a copy named
+    # after the product number, and the request records which original it was.
+    def _attach_files(self, req: Request) -> None:
+        page = self._page()
+        req.upload_names = []
+        self._check_uploads_allowed(req.files)   # all of them, before anything goes up
+        for n, path in enumerate(req.files, 1):
+            name = portal_file_name(path, req.license, n, self.upload_name_re)
+            if name == path.name:
+                source = path
+            elif _in_moh_sub(path):
+                source = _rename_in_place(path, name)   # MOH_SUB holds the files put there to be filed
+                name = source.name
+                req.files[n - 1] = source
+            else:
+                source = self._renamed_copy(path, name, req)
+            req.upload_names.append(name if source == path else f"{path.name} -> {name}")
+
+            # The file input is hidden, so it is found without the on-screen check
+            inputs = self._any_locator("file_input")
+            if inputs is not None:
+                inputs.last.set_input_files(str(source))
             else:
                 with page.expect_file_chooser() as chooser:
-                    self._locate(self.selectors["add_file_button"]).first.click()
-                chooser.value.set_files(str(path))
+                    self._click("add_file_button")
+                chooser.value.set_files(str(source))
             page.wait_for_load_state("networkidle")
-            if not page.get_by_text(path.name, exact=False).count():
+            if not page.get_by_text(name, exact=False).count():
                 time.sleep(1.0)  # give slow uploads a moment before the next file
 
-    # After 'send', wait for the confirmation (with its request number) to appear; returns the number if found
-    def _wait_for_confirmation(self, timeout_s: float = 20.0) -> str:
-        page = self._page()
-        page.wait_for_load_state("networkidle")
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            reference = _find_reference(page.inner_text("body"))
-            if reference:
-                return reference
-            time.sleep(0.5)
-        return ""
+    # The portal takes at most 15 PDFs of at most 15 MB each — say so plainly instead of failing on send
+    def _check_uploads_allowed(self, files: list[Path]) -> None:
+        if len(files) > UPLOAD_MAX_FILES:
+            raise RuntimeError(f"{len(files)} files were chosen; the portal takes at most {UPLOAD_MAX_FILES}")
+        for path in files:
+            if path.suffix.lower() != UPLOAD_SUFFIX:
+                raise RuntimeError(f"the portal only accepts PDF attachments, but '{path.name}' is "
+                                   f"{path.suffix or 'without an extension'}")
+            size = path.stat().st_size
+            if size > UPLOAD_MAX_BYTES:
+                raise RuntimeError(f"'{path.name}' is {size / 1048576:.1f} MB; the portal's limit is 15 MB")
 
-    # Copy the confirmation screenshot into each of the batch's attachment folders (only after a real send)
-    def _save_confirmation_to_folder(self, req: Request, shot: Path, reference: str) -> str:
-        if not req.folders:
-            return f"screenshot: {shot.name}"
-        stamp = reference or datetime.now().strftime("%d.%m.%Y %H%M")
-        name = f"MOH confirmation {req.batch} {stamp}.png"
+    # Copy of a file under a name the portal accepts, kept in results\renamed uploads\ as the record of
+    # exactly what was sent
+    def _renamed_copy(self, path: Path, name: str, req: Request) -> Path:
+        folder = self.settings.results_dir / RENAMED_DIR / f"{datetime.now():%Y%m%d}_row{req.excel_row}_{req.batch}"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        shutil.copy2(path, target)
+        return target
+
+    # Both declarations on the last step are Angular Material checkboxes: the real <input> is hidden under
+    # the styled box, so click the box itself and confirm it really got ticked.
+    # 'onBehalfOfDeclaration' is only there when filing on behalf of a pharmacist.
+    def _tick_declarations(self) -> None:
+        self._tick("declaration_checkbox", required=True)
+        self._tick("on_behalf_checkbox", required=False)
+
+    def _tick(self, key: str, required: bool) -> None:
+        box = self._first_visible(key, timeout_ms=8000 if required else 0)
+        if box is None:
+            if required:
+                raise RuntimeError(f"could not find the declaration checkbox (tried {self.selectors[key]})")
+            return
+        box.scroll_into_view_if_needed()
+        tick = box.locator("input[type=checkbox]")
+        if tick.count() and tick.first.is_checked():
+            return
+        label = box.locator("label")
+        (label.first if label.count() else box).click()
+        if tick.count() and not tick.first.is_checked():
+            raise RuntimeError(f"the declaration checkbox ({key}) did not get ticked")
+
+    # ---- after sending ----------------------------------------------------------------------------
+
+    # Press 'שלח בקשה' and wait for the portal to confirm. Returns (request number, confirmed?).
+    # The number is read from the confirmation text, and, when the page does not spell it out, from the
+    # portal's own answer to the submit call — that answer is also proof the request was accepted.
+    def _send(self) -> tuple[str, bool]:
+        page = self._page()
+        replies: list[str] = []
+
+        def on_response(response) -> None:  # noqa: ANN001
+            if "/api/" not in response.url.lower() or response.request.method == "GET":
+                return
+            try:
+                replies.append(f"{response.status} {response.url} {response.text()[:2000]}")
+            except Exception:
+                pass
+
+        page.on("response", on_response)
         try:
-            for folder in req.folders:
+            self._click("submit_button")
+            page.wait_for_load_state("networkidle")
+            deadline = time.monotonic() + 30.0
+            while True:
+                text = page.inner_text("body")
+                reference = _find_reference(text)
+                if reference:
+                    return reference, True
+                if CONFIRMED_RE.search(text):
+                    return _reference_from_replies(replies), True
+                from_api = _reference_from_replies(replies)
+                if from_api:
+                    return from_api, True
+                if time.monotonic() >= deadline:
+                    return "", False
+                time.sleep(0.5)
+        finally:
+            page.remove_listener("response", on_response)
+
+    # Copy the confirmation screenshot into every one of the batch's attachment folders — one submission
+    # can cover folders of several deliveries, and each of them has to carry the proof.
+    # Returns (what to say on the row, the folders the screenshot reached).
+    def _save_confirmation_to_folders(self, req: Request, shot: Path, reference: str) -> tuple[str, list[Path]]:
+        if not req.folders:
+            return f"screenshot: {shot.name}", []
+        stamp = reference or datetime.now().strftime("%d.%m.%Y %H%M")
+        name = confirmation_name(req.batch, stamp)
+        reached: list[Path] = []
+        failed: list[str] = []
+        for folder in req.folders:   # one folder refusing the copy must not cost the others theirs
+            try:
                 shutil.copy2(shot, folder / name)
-            return f"confirmation saved to batch folder: {name}"
-        except OSError as exc:
-            return f"could not save confirmation to batch folder ({exc}); copy is in results: {shot.name}"
+                reached.append(folder)
+            except OSError as exc:
+                failed.append(f"{folder} ({exc})")
+        said = f"confirmation saved to {len(reached)} of {len(req.folders)} batch folder(s): {name}"
+        if failed:
+            said += " | could not save to " + "; ".join(failed) + f"; copy is in results: {shot.name}"
+        return said, reached
 
     def _screenshot(self, req: Request, tag: str, full_page: bool = True) -> Path:
         self.shots_dir.mkdir(parents=True, exist_ok=True)
@@ -417,7 +672,77 @@ class Portal:
         return path
 
 
-# Compare names ignoring spaces, commas and case
+# Name to upload `path` under. The portal refuses file names outside its own pattern (Hebrew or English
+# letters, digits, space and  ) ( . _ -  , up to 100 characters), so such a file goes up as a copy named
+# '<product number> <n>.pdf' — the number of the product it belongs to, and its place in the request, so
+# the submissions log ties it back to the original.
+def portal_file_name(path: Path, license_number: str, index: int, allowed: re.Pattern[str]) -> str:
+    if allowed.match(path.name):
+        return path.name
+    stem = re.sub(r"[^)(a-zA-Z._ א-ת0-9-]", "", license_number).strip() or "attachment"
+    suffix = path.suffix.lower()
+    return f"{stem} {index}{suffix if allowed.match('x' + suffix) else UPLOAD_SUFFIX}"
+
+
+# Files inside a MOH_SUB folder are the ones put there to be filed and nothing else reads them, so one
+# the portal would refuse is renamed on the share itself rather than copied.
+def _in_moh_sub(path: Path) -> bool:
+    return path.parent.name.lower() == MOH_SUB_DIR
+
+
+# Rename `path` to `name` in its own folder, stepping the number up if that name is taken
+def _rename_in_place(path: Path, name: str) -> Path:
+    stem, suffix = Path(name).stem, Path(name).suffix
+    target = path.with_name(name)
+    bump = 1
+    while target.exists() and target != path:
+        bump += 1
+        target = path.with_name(f"{stem}-{bump}{suffix}")
+    try:
+        path.rename(target)
+    except OSError as exc:
+        raise RuntimeError(f"the portal will not accept the name '{path.name}', and it could not be renamed "
+                           f"to '{target.name}' in MOH_SUB ({exc}) — it may be open in another program") from exc
+    return target
+
+
+# 'a,b.pdf -> 146-13-33189-00 1.pdf' for every file that had to be renamed, for the row's message
+def _renamed_note(req: Request) -> str:
+    renamed = [n for n in req.upload_names if " -> " in n]
+    return ("renamed for upload: " + "; ".join(renamed)) if renamed else ""
+
+
+# Elements of `locator` that are on screen. Playwright's own 'visible=true' still matches boxes of zero
+# height — the login page keeps a second, collapsed 'כניסה' button for the phone-code step — so the ones
+# with no height are dropped here.
+def _visible(locator: Locator) -> list[Locator]:
+    try:
+        candidates = locator.locator("visible=true").all()
+    except Exception:
+        return []
+    found = []
+    for hit in candidates:
+        try:
+            box = hit.bounding_box()
+        except Exception:
+            continue
+        if box and box["height"] > 0 and box["width"] > 0:
+            found.append(hit)
+    return found
+
+
+# config.yaml may give one selector or a list of them; inside, every entry is a list of candidates
+def _as_candidates(overrides: dict[str, object]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for key, value in (overrides or {}).items():
+        out[key] = [str(v) for v in value] if isinstance(value, (list, tuple)) else [str(value)]
+    return out
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
 # Short texts around every 'שלום' on the page: the element itself and a few levels up, because the
 # greeting is often split, e.g. <span>שלום</span><span>דוד</span>
 GREETING_TEXTS_JS = """() => {
@@ -443,7 +768,25 @@ def _norm_name(text: str) -> str:
     return re.sub(r"[\s,]+", "", text or "").lower()
 
 
-# Best-effort grab of the request/reference number shown after sending
+# Best-effort grab of the request number shown after sending. The new portal says
+# 'התקבלה בקשה לשחרור אצווה שמספרה : 12345'.
 def _find_reference(page_text: str) -> str:
-    m = re.search(r"(?:מספר\s*(?:בקשה|פניה|פנייה|אסמכתא)|reference)\D{0,10}(\d{4,})", page_text, re.IGNORECASE)
+    m = re.search(r"(?:שמספרה|שמספרו|מספר\s*(?:ה?בקשה|ה?דיווח|פניה|פנייה|אסמכתא)|reference)\D{0,12}(\d{3,})",
+                  page_text, re.IGNORECASE)
     return m.group(1) if m else ""
+
+
+# The number out of the portal's own answer to the submit call, for when the page does not spell it out.
+# Only the request's own id fields — a bare "id" appears in almost every payload and would turn an
+# unrelated call into a false confirmation, which is the very thing this is here to stop.
+_REPLY_ID_RE = re.compile(r'"(?:requestId|reportId|requestObjId|objId)"\s*:\s*"?(\d{3,})"?', re.IGNORECASE)
+
+
+def _reference_from_replies(replies: list[str]) -> str:
+    for reply in reversed(replies):          # the submit call is the last one to answer
+        if not reply.startswith("2"):        # only a 2xx answer means the portal took it
+            continue
+        m = _REPLY_ID_RE.search(reply)
+        if m:
+            return m.group(1)
+    return ""

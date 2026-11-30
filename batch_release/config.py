@@ -27,6 +27,18 @@ DEFAULT_COLUMNS = {
 
 MODES = ("dry-run", "confirm", "auto")
 
+# The portal home page is tab-based: one tab per domain, and inside it two dropdowns (the unit, then the
+# kind of request) before 'להגשת הבקשה' opens the form. These are the choices this app always makes.
+DEFAULT_PORTAL_URL = "https://pharmaceuticalil.health.gov.il/"
+DEFAULT_BATCH_TAB = "אצווה"
+DEFAULT_UNIT_OPTION = "המכון לביקורת ותקינה"
+DEFAULT_REQUEST_TYPE_OPTION = "אצווה לתכשיר רשום"
+
+# What the portal's own uploader accepts as an attachment file name (read from its settings):
+# Hebrew or English letters, digits, space and  ) ( . _ -  , at most 100 characters. A file whose name
+# breaks this is uploaded under a generated name instead — see portal.portal_file_name.
+DEFAULT_UPLOAD_NAME_PATTERN = r"^[)(a-zA-Z._ א-ת0-9-]{1,100}$"
+
 
 @dataclass
 class UserProfile:
@@ -51,7 +63,11 @@ class Settings:
     portal_date_format: str = "%d/%m/%Y"
     browser_channel: str = "chrome"
     results_dir: Path = PROJECT_ROOT / "results"
-    selectors: dict[str, str] = field(default_factory=dict)
+    selectors: dict[str, str | list[str]] = field(default_factory=dict)
+    batch_tab: str = DEFAULT_BATCH_TAB
+    unit_option: str = DEFAULT_UNIT_OPTION
+    request_type_option: str = DEFAULT_REQUEST_TYPE_OPTION
+    upload_name_pattern: str = DEFAULT_UPLOAD_NAME_PATTERN
     modes: tuple[str, ...] = MODES   # modes offered in the app (e.g. only 'auto' once things are stable)
     default_mode: str = "dry-run"    # mode selected when the app opens; always one of `modes`
 
@@ -61,7 +77,7 @@ def load_settings(path: Path) -> Settings:
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     columns = {**DEFAULT_COLUMNS, **(raw.get("columns") or {})}
     return Settings(
-        portal_url=raw.get("portal_url", "https://qpbatchrelease.health.gov.il/batch-release"),
+        portal_url=raw.get("portal_url", DEFAULT_PORTAL_URL),
         attachments_root=_resolve(raw["attachments_root"]),
         users=_parse_users(raw.get("users")),
         columns=columns,
@@ -70,6 +86,10 @@ def load_settings(path: Path) -> Settings:
         browser_channel=raw.get("browser_channel", "chrome"),
         results_dir=_resolve(raw.get("results_dir", "results")),
         selectors=raw.get("selectors") or {},
+        batch_tab=str(raw.get("batch_tab") or DEFAULT_BATCH_TAB),
+        unit_option=str(raw.get("unit_option") or DEFAULT_UNIT_OPTION),
+        request_type_option=str(raw.get("request_type_option") or DEFAULT_REQUEST_TYPE_OPTION),
+        upload_name_pattern=str(raw.get("upload_name_pattern") or DEFAULT_UPLOAD_NAME_PATTERN),
         **_modes(raw),
     )
 

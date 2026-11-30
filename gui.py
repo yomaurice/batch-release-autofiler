@@ -15,7 +15,7 @@ from batch_release.config import BUNDLE_ROOT, PROJECT_ROOT, Settings, UserProfil
 from batch_release.config_store import save_changes
 from batch_release.credentials import delete_login, get_login, save_login
 from batch_release.planner import NEEDS_ATTENTION, READY, SKIPPED, Request, build_plan
-from batch_release.report import (load_ledger, refresh_submissions_log, submissions_log_path, summarize,
+from batch_release.report import (load_submissions, refresh_submissions_log, submissions_log_path, summarize,
                                    write_report)
 
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
@@ -48,9 +48,10 @@ STATUS_STYLE = {
     "FILLED (not sent)": ("Filled (dry run)", "#1d4ed8", "#eff6ff"),
     "FILED": ("Sent", "#047857", "#d1fae5"),
     "FAILED": ("Failed", "#b91c1c", "#fef2f2"),
+    "NOT CONFIRMED (check the portal)": ("Not confirmed", "#b91c1c", "#fef2f2"),
     "NOT SENT (you declined)": ("Not sent", "#64748b", "#f8fafc"),
 }
-STAT_TILES = [READY, NEEDS_ATTENTION, SKIPPED, "FILED", "FAILED"]
+STAT_TILES = [READY, NEEDS_ATTENTION, SKIPPED, "FILED", "FAILED", "NOT CONFIRMED (check the portal)"]
 
 COLUMNS = [("row", "ROW", 56), ("status", "STATUS", 140), ("batch", "BATCH", 120), ("product", "PRODUCT", 240),
            ("license", "LICENSE", 130), ("lot", "LOT CREATED", 100), ("files", "FILES TO UPLOAD", 300),
@@ -87,16 +88,16 @@ class GuiPrompts:
     def wait_for_login(self, retry: bool) -> None:
         if retry:
             self._ask("Not logged in yet",
-                      "Finish logging in and wait for the submitted-batches list, then click again.",
+                      "Finish logging in and wait for the portal home page with its tabs, then click again.",
                       [("I'm logged in", "ok")])
         elif self.app.login_saved:
             self._ask("Enter the code from your phone",
-                      "Your username and password were filled in Chrome. Type the 2FA code there, wait for the "
-                      "submitted-batches list, then click:", [("I'm logged in", "ok")])
+                      "Your ID number and year of birth were filled in Chrome. Type the code sent to your phone "
+                      "there, wait for the portal home page, then click:", [("I'm logged in", "ok")])
         else:
             self._ask("Log in to the MOH portal",
-                      "Log in in the Chrome window (password + 2FA). When you see the submitted-batches list, "
-                      "click:", [("I'm logged in", "ok")])
+                      "Log in in the Chrome window: ID number and year of birth, then the code sent to your "
+                      "phone. When you see the portal home page, click:", [("I'm logged in", "ok")])
 
     def confirm_send(self, req: Request) -> bool:
         return self._ask(f"Send batch {req.batch}?",
@@ -118,18 +119,21 @@ class LoginDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(self, text=f"Portal login — {profile.display_name or profile.sap_user}",
                      font=(FONT, 18, "bold"), text_color=TEXT).pack(anchor="w", padx=24, pady=(22, 2))
-        ctk.CTkLabel(self, text="Saved encrypted in Windows Credential Manager, for your Windows account only. "
-                                "You still type the code from your phone.",
+        ctk.CTkLabel(self, text="The portal asks for your ID number and year of birth. Both are saved encrypted "
+                                "in Windows Credential Manager, for your Windows account only. You still type "
+                                "the code sent to your phone.",
                      font=(FONT, 12), text_color=MUTED, justify="left", wraplength=400).pack(anchor="w", padx=24)
         existing = get_login(profile.sap_user)
-        _field_label(self, "ID / username").pack(anchor="w", padx=26, pady=(18, 4))
-        self.user = _entry(self, "ת.ז / שם משתמש")
+        _field_label(self, "ID number (ת.ז)").pack(anchor="w", padx=26, pady=(18, 4))
+        self.user = _entry(self, "תעודת זהות — 9 digits")
         self.user.pack(fill="x", padx=24)
         if existing:
-            self.user.insert(0, existing.username)
-        _field_label(self, "Password").pack(anchor="w", padx=26, pady=(12, 4))
-        self.pwd = _entry(self, "Type to replace the saved password" if existing else "Password", show="•")
+            self.user.insert(0, existing.id_number)
+        _field_label(self, "Year of birth").pack(anchor="w", padx=26, pady=(12, 4))
+        self.pwd = _entry(self, "שנת לידה — e.g. 1982")
         self.pwd.pack(fill="x", padx=24)
+        if existing:
+            self.pwd.insert(0, existing.birth_year)
 
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x", padx=24, pady=22)
@@ -137,11 +141,11 @@ class LoginDialog(ctk.CTkToplevel):
         _button(row, "Cancel", self.destroy, width=90).pack(side="right", padx=8)
         if existing:
             _button(row, "Remove saved login", self._remove, width=150, danger=True).pack(side="left")
-        self.after(150, lambda: (self.grab_set(), self.pwd.focus() if existing else self.user.focus()))
+        self.after(150, lambda: (self.grab_set(), self.user.focus()))
 
     def _save(self) -> None:
         if not self.user.get().strip() or not self.pwd.get():
-            messagebox.showwarning("Missing", "Enter both username and password.", parent=self)
+            messagebox.showwarning("Missing", "Enter both the ID number and the year of birth.", parent=self)
             return
         save_login(self.profile.sap_user, self.user.get(), self.pwd.get())
         self.saved = True
@@ -694,7 +698,7 @@ class App(ctk.CTk):
 
         def work() -> None:
             try:
-                plan = build_plan(path, settings, load_ledger(settings.results_dir), only_user=user)
+                plan = build_plan(path, settings, load_submissions(settings.results_dir), only_user=user)
                 report = write_report(settings.results_dir, plan, f"plan_{user}")
                 self.call(lambda: self._plan_done(plan, report))
             except Exception as exc:

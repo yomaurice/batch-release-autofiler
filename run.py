@@ -5,13 +5,13 @@ from pathlib import Path
 
 from batch_release.config import MODES, PROJECT_ROOT, load_settings
 from batch_release.planner import READY, build_plan
-from batch_release.report import load_ledger, summarize, write_report
+from batch_release.report import load_submissions, summarize, write_report
 
 
 # Resolve the Excel export, print a summary and write the plan workbook
 def cmd_plan(args: argparse.Namespace) -> list:
     settings = load_settings(args.config)
-    plan = build_plan(args.excel, settings, load_ledger(settings.results_dir), only_user=args.user)
+    plan = build_plan(args.excel, settings, load_submissions(settings.results_dir), only_user=args.user)
     if args.rows:
         wanted = set(args.rows)
         plan = [r for r in plan if r.excel_row in wanted]
@@ -66,7 +66,8 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     with Portal(settings) as portal:
         page = portal._page()
         page.goto(settings.portal_url)
-        input(">>> Log in, open the new-request form, then press Enter to capture its fields... ")
+        input(">>> Log in, open the step you want to calibrate (the 'אצווה' tab, or a step of the form), "
+              "then press Enter to capture its fields... ")
         out = portal.inspect_form(settings.results_dir / "form_controls.json")
         page.screenshot(path=str(settings.results_dir / "form_controls.png"), full_page=True)
     print(f"Form controls written to: {out}")

@@ -78,6 +78,24 @@ class FolderIndex:
         return FolderMatch(same_lot, candidates=candidates)
 
 
+
+# The confirmation screenshot the app saves into a batch's own folder(s) after a real send. Its presence
+# there is what tells a later run that this batch really was filed — see planner._filed_before.
+CONFIRMATION_PREFIX = "MOH confirmation"
+
+
+def confirmation_name(batch: str, stamp: str) -> str:
+    return f"{CONFIRMATION_PREFIX} {batch} {stamp}.png"
+
+
+# Does this folder already hold a confirmation screenshot for that batch?
+def has_confirmation(folder: Path, batch: str) -> bool:
+    start = f"{CONFIRMATION_PREFIX} {batch} ".lower()
+    try:
+        return any(p.name.lower().startswith(start) and p.is_file() for p in folder.iterdir())
+    except OSError:
+        return False
+
 MOH_SUB_DIR = "moh_sub"
 REPLENISH_PREFIX = "ok 3rd p replenish"
 REPORT_MARK = "report-"

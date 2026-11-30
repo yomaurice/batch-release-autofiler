@@ -47,7 +47,7 @@ def test_empty_ud_code_is_skipped(tmp_path: Path) -> None:
     }).to_excel(tmp_path / "exp.xlsx", index=False)
     (tmp_path / "root" / "u1").mkdir(parents=True)
     settings = Settings("x", tmp_path / "root", {"U1": UserProfile("U1", "u1")})
-    plan = build_plan(tmp_path / "exp.xlsx", settings, set())
+    plan = build_plan(tmp_path / "exp.xlsx", settings, {})
     assert plan[1].status == SKIPPED and plan[1].message == "UD code is empty"
     assert plan[0].status != SKIPPED
 

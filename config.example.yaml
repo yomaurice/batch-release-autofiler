@@ -1,6 +1,12 @@
 # Copy this file to config.yaml and edit it. config.yaml is not committed to git.
 
-portal_url: https://qpbatchrelease.health.gov.il/batch-release
+portal_url: https://pharmaceuticalil.health.gov.il/
+
+# The portal home page is tab-based. The app always opens this tab, picks these two dropdown values and
+# presses 'להגשת הבקשה'. An option matches when it contains this text (or this text contains it).
+batch_tab: אצווה
+unit_option: המכון לביקורת ותקינה
+request_type_option: אצווה לתכשיר רשום
 
 # Root holding one sub-folder per user, each containing '<PRODUCT> <batch> <dd.mm.yyyy> <delivery>' folders.
 # Work PC:  S:\Batch ready for release\AA Pending QP Release\AA RELEASED & BEFORE MOH PORTAL
@@ -12,8 +18,8 @@ folder_search_depth: 3          # folder levels searched below each user's folde
 #   folder       = their sub-folder under attachments_root
 #   portal_name  = their name exactly as in the portal greeting "שלום, <name>" (top-left after login).
 #                  The app checks it after login, so nobody can file under someone else's account.
-# Portal username + password are NOT stored here: enter them once in the app ("Login details"),
-# and they are kept encrypted in Windows Credential Manager.
+# Login details are NOT stored here: the portal asks for an ID number (ת.ז) and a year of birth, entered
+# once in the app ("Login details") and kept encrypted in Windows Credential Manager.
 users:
   DSABAG01:
     display_name: Dudi
@@ -30,6 +36,11 @@ users:
 
 # Date format typed into the portal's date fields
 portal_date_format: "%d/%m/%Y"
+
+# File names the portal accepts for attachments (its own rule): Hebrew or English letters, digits, space
+# and  ) ( . _ -  , up to 100 characters. Any other file is uploaded as a copy named
+# '<product number> <n>.pdf', and the submissions log records which original that was.
+upload_name_pattern: "^[)(a-zA-Z._ א-ת0-9-]{1,100}$"
 
 # Run modes:  dry-run = fill only, never send   confirm = ask before each send   auto = send all automatically
 # modes        = the modes offered in the app (e.g. just [auto] once things are stable)
@@ -52,6 +63,7 @@ columns:
   product: Short text for inspection object
   ud_code: UD code              # rows with an empty UD code are skipped
 
-# Override how form elements are found, after running `python run.py inspect`.
-# Prefix label: / text: / role:, or give a CSS selector, e.g.  batch_number: "input[formcontrolname=batchNumber]"
+# Override how form elements are found, after running `python run.py inspect`. Each entry is one selector
+# or a list of them tried in order. Prefix label: / text: / exact: / button: / role:<role>=<name>, or give
+# a CSS selector, e.g.  batch_number: "input[formcontrolname=batchNumber]"
 selectors: {}
