@@ -582,10 +582,7 @@ class App(ctk.CTk):
     # ---------- config / person / file ----------
 
     def _load_config(self, reset_mode: bool = False) -> None:
-        example = BUNDLE_ROOT / "config.example.yaml"
-        if not CONFIG_PATH.exists() and example.exists():  # first start: begin from the example settings
-            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(example, CONFIG_PATH)
+        _seed_config()
         if not CONFIG_PATH.exists():
             messagebox.showerror("Settings missing", f"{CONFIG_PATH} not found.\nCopy config.example.yaml to "
                                                      "config.yaml and edit it.")
@@ -979,10 +976,20 @@ def _open(path: Path) -> None:
         messagebox.showerror("Cannot open", str(exc))
 
 
-# BatchRelease.exe --selftest: check the browser can be driven, write the outcome next to config.yaml
+# First start on a PC: begin from the settings shipped with the app
+def _seed_config() -> None:
+    example = BUNDLE_ROOT / "config.example.yaml"
+    if not CONFIG_PATH.exists() and example.exists():
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(example, CONFIG_PATH)
+
+
+# BatchRelease.exe --selftest: check the browser can be driven, write the outcome next to config.yaml.
+# It is the first thing run on a new PC, before the app has ever been opened, so it seeds config.yaml itself
 def _selftest() -> None:
     from batch_release.portal import browser_selftest
     try:
+        _seed_config()
         result = "OK: " + browser_selftest(load_settings(CONFIG_PATH))
     except Exception:
         result = "FAILED:\n" + traceback.format_exc()
