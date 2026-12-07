@@ -4,7 +4,7 @@ portal_url: https://pharmaceuticalil.health.gov.il/
 
 # The portal home page is tab-based. The app always opens this tab, picks these two dropdown values and
 # presses 'להגשת הבקשה'. An option matches when it contains this text (or this text contains it).
-batch_tab: אצווה
+batch_tab: אצוות
 unit_option: המכון לביקורת ותקינה
 request_type_option: אצווה לתכשיר רשום
 

@@ -10,7 +10,7 @@ documents and, depending on the mode, sends it.
 
 ## The portal, step by step
 
-The home page is tab-based, so for every row the app opens the **אצווה** tab, picks **המכון לביקורת ותקינה**
+The home page is tab-based, so for every row the app opens the **אצוות** tab, picks **המכון לביקורת ותקינה**
 and **אצווה לתכשיר רשום** in the two dropdowns, presses **להגשת הבקשה**, and then walks the wizard:
 
 | Step | What the app does |
@@ -20,7 +20,9 @@ and **אצווה לתכשיר רשום** in the two dropdowns, presses **להג�
 | הוספת צרופות | uploads the batch's files (**בחר קובץ**), ticks the declaration → **שלח בקשה** |
 
 The tab and the two dropdown values are `batch_tab`, `unit_option` and `request_type_option` in
-`config.yaml`, in case the portal renames them.
+`config.yaml`, in case the portal renames them. The tab is a convenience rather than a requirement:
+the portal opens on it, so when its name cannot be matched the app carries on as long as **להגשת הבקשה**
+and its dropdowns are on the page.
 
 ### Logging in
 

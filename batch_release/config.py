@@ -1,4 +1,5 @@
 """Loading of config.yaml into a typed settings object."""
+import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,8 @@ MODES = ("dry-run", "confirm", "auto")
 # The portal home page is tab-based: one tab per domain, and inside it two dropdowns (the unit, then the
 # kind of request) before 'להגשת הבקשה' opens the form. These are the choices this app always makes.
 DEFAULT_PORTAL_URL = "https://pharmaceuticalil.health.gov.il/"
-DEFAULT_BATCH_TAB = "אצווה"
+RETIRED_PORTAL_HOSTS = ("qpbatchrelease.health.gov.il",)   # the portal before the rewrite
+DEFAULT_BATCH_TAB = "אצוות"      # the tab strip says אצוות; a single request is an אצווה
 DEFAULT_UNIT_OPTION = "המכון לביקורת ותקינה"
 DEFAULT_REQUEST_TYPE_OPTION = "אצווה לתכשיר רשום"
 
@@ -83,7 +85,7 @@ def load_settings(path: Path) -> Settings:
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     columns = {**DEFAULT_COLUMNS, **(raw.get("columns") or {})}
     return Settings(
-        portal_url=raw.get("portal_url", DEFAULT_PORTAL_URL),
+        portal_url=_portal_url(raw.get("portal_url")),
         attachments_root=_resolve(raw["attachments_root"]),
         users=_parse_users(raw.get("users")),
         columns=columns,
@@ -99,6 +101,18 @@ def load_settings(path: Path) -> Settings:
         upload_name_pattern=str(raw.get("upload_name_pattern") or DEFAULT_UPLOAD_NAME_PATTERN),
         **_modes(raw),
     )
+
+
+# config.yaml is written once, on the first run, and never refreshed - so one written before the portal
+# was rewritten still sends the app to the old address. It only redirects to the new one, which costs a
+# hop and makes the log confusing, so the old address is swapped for today's and the swap is logged.
+def _portal_url(configured: object) -> str:
+    url = str(configured or "").strip() or DEFAULT_PORTAL_URL
+    if any(host in url for host in RETIRED_PORTAL_HOSTS):
+        logging.getLogger(__name__).warning(
+            "config.yaml still points at the old portal (%s); using %s instead", url, DEFAULT_PORTAL_URL)
+        return DEFAULT_PORTAL_URL
+    return url
 
 
 # 'modes' = the modes offered (in the standard order); 'default_mode' falls back to the first offered one

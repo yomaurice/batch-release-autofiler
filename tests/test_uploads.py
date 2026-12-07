@@ -66,6 +66,6 @@ def test_selector_overrides_accept_one_value_or_many() -> None:
 # The choices the app makes on the new, tab-based home page
 def test_portal_defaults_point_at_the_new_site() -> None:
     assert DEFAULT_PORTAL_URL == "https://pharmaceuticalil.health.gov.il/"
-    assert DEFAULT_BATCH_TAB == "אצווה"
+    assert DEFAULT_BATCH_TAB == "אצוות"
     assert DEFAULT_UNIT_OPTION == "המכון לביקורת ותקינה"
     assert DEFAULT_REQUEST_TYPE_OPTION == "אצווה לתכשיר רשום"

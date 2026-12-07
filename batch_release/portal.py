@@ -43,7 +43,7 @@ DEFAULT_SELECTORS: dict[str, list[str]] = {
     "institute_radio": ["mat-radio-button", "moh-radiobutton-group label"],
     "institute_submit": ["button:אישור", "moh-submit-button button"],
     # Portal home: the tab strip, the two dropdowns inside the tab, and the button that opens the form
-    "batch_tab": ["role:tab=אצווה", "exact:אצווה"],
+    "batch_tab": ["role:tab={tab}", "role:link={tab}", "exact:{tab}"],
     "dropdown": ["mat-select", "[role=combobox]"],
     "dropdown_option": ["mat-option", "[role=option]"],
     "request_button": ["button:להגשת הבקשה", "text:להגשת הבקשה"],
@@ -179,6 +179,8 @@ class Portal:
         self.profile = profile    # who this run files for; every request must be theirs
         self.login = login        # saved ID + year of birth to pre-fill (you still type the phone code)
         self.selectors = {**DEFAULT_SELECTORS, **_as_candidates(settings.selectors)}
+        if "batch_tab" not in (settings.selectors or {}):
+            self.selectors["batch_tab"] = tab_candidates(settings.batch_tab)
         self.upload_name_re = re.compile(settings.upload_name_pattern)
         self.shots_dir = settings.results_dir / "screenshots"
         self._pw = None
@@ -381,9 +383,11 @@ class Portal:
         recent = [t for t in dict.fromkeys(self.popups) if not KEEP_ALIVE_RE.search(t)]
         return " | ".join(recent[-2:])[:300]
 
-    # Logged in and on the portal home page: the 'אצווה' tab is there to be clicked
+    # Logged in and on the portal home page. What matters is the panel the app fills in - 'להגשת
+    # הבקשה' and its two dropdowns - so the tab strip is only ever a second way of telling.
     def _home_ready(self, timeout_ms: int) -> bool:
-        return self._first_visible("batch_tab", timeout_ms) is not None
+        return (self._first_visible("request_button", timeout_ms) is not None
+                or self._first_visible("batch_tab", timeout_ms=0) is not None)
 
     # Guard: the portal says 'שלום, <name>' — it must be the selected person, so nobody files another's batches
     def _verify_identity(self) -> None:
@@ -596,10 +600,9 @@ class Portal:
         page = self._page()
         page.goto(self.settings.portal_url)
         page.wait_for_load_state("networkidle")
-        if self._first_visible("batch_tab", timeout_ms=5000) is None:
+        if not self._home_ready(timeout_ms=5000):
             self._choose_institute()    # a new session: the portal is asking for the institute again
-        self._click("batch_tab")
-        page.wait_for_timeout(500)
+        self._open_batch_tab()
         self._choose_option(self.settings.unit_option, "unit")
         self._choose_option(self.settings.request_type_option, "kind of request")
         self._click("request_button")
@@ -607,6 +610,20 @@ class Portal:
         if self._first_visible("batch_number", timeout_ms=20000) is None:
             self._check_site_errors("after 'להגשת הבקשה'")
             raise RuntimeError("the batch-details step did not open — session may have expired, log in again")
+
+    # Open the tab holding the batch requests. It is the one the portal opens on, so a tab strip that
+    # cannot be matched is no reason to stop when the panel it leads to is already on screen.
+    def _open_batch_tab(self) -> None:
+        tab = self._first_visible("batch_tab", timeout_ms=8000)
+        if tab is not None:
+            tab.click()
+            self._page().wait_for_timeout(600)
+            return
+        if self._first_visible("request_button", timeout_ms=0) is None:
+            raise RuntimeError(f"neither the '{self.settings.batch_tab}' tab nor 'להגשת הבקשה' is on the "
+                               "page — check batch_tab in config.yaml against the portal's tab strip")
+        log.info("the tab strip did not match '%s', but 'להגשת הבקשה' is on screen: carrying on",
+                 self.settings.batch_tab)
 
     # Pick `wanted` in whichever of the tab's dropdowns offers it: each is opened in turn and closed again
     # if it does not, so the two need not be told apart by their position.
@@ -853,6 +870,20 @@ def _visible(locator: Locator) -> list[Locator]:
         if box and box["height"] > 0 and box["width"] > 0:
             found.append(hit)
     return found
+
+
+# How to look for the tab: by the name in config.yaml, and by the other of אצווה / אצוות, so that a
+# config.yaml written against either spelling still finds it.
+def tab_candidates(name: str) -> list[str]:
+    names = [n for n in dict.fromkeys([name, _other_number(name)]) if n]
+    return [spec.format(tab=n) for n in names for spec in DEFAULT_SELECTORS["batch_tab"]]
+
+
+TAB_SPELLINGS = ("אצווה", "אצוות")
+
+
+def _other_number(name: str) -> str:
+    return next((other for one, other in (TAB_SPELLINGS, TAB_SPELLINGS[::-1]) if name == one), "")
 
 
 # config.yaml may give one selector or a list of them; inside, every entry is a list of candidates
