@@ -3,6 +3,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from batch_release.applog import start_logging
 from batch_release.config import MODES, PROJECT_ROOT, load_settings
 from batch_release.planner import READY, build_plan
 from batch_release.report import load_submissions, summarize, write_report
@@ -11,6 +12,7 @@ from batch_release.report import load_submissions, summarize, write_report
 # Resolve the Excel export, print a summary and write the plan workbook
 def cmd_plan(args: argparse.Namespace) -> list:
     settings = load_settings(args.config)
+    start_logging(settings.results_dir, f"run.py {args.command} {getattr(args, 'excel', '')}")
     plan = build_plan(args.excel, settings, load_submissions(settings.results_dir), only_user=args.user)
     if args.rows:
         wanted = set(args.rows)

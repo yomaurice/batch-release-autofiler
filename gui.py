@@ -1,4 +1,5 @@
 """Desktop UI for the Batch Release Autofiler (double-click start.bat)."""
+import logging
 import os
 import queue
 import shutil
@@ -11,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
+from batch_release.applog import collect_diagnostics, start_logging
 from batch_release.config import BUNDLE_ROOT, PROJECT_ROOT, Settings, UserProfile, load_settings
 from batch_release.config_store import save_changes
 from batch_release.credentials import delete_login, get_login, save_login
@@ -527,6 +529,7 @@ class App(ctk.CTk):
         _step(controls, "2", "File the requests").pack(side="left", padx=(0, 16))
         _button(controls, "Open results folder", lambda: self.settings and _open(self.settings.results_dir),
                 width=160).pack(side="right")
+        _button(controls, "Save diagnostics", self._save_diagnostics, width=150).pack(side="right", padx=(8, 0))
         _button(controls, "Submitted requests", self._open_submissions_log, width=160).pack(side="right", padx=(8, 0))
         self.log_btn = _button(controls, "Activity log", self._toggle_log, width=120)
         self.log_btn.pack(side="right", padx=8)
@@ -585,6 +588,7 @@ class App(ctk.CTk):
         except Exception as exc:
             messagebox.showerror("Settings error", f"config.yaml could not be read:\n{exc}")
             return
+        start_logging(self.settings.results_dir, "settings loaded")
         labels = [p.label for p in self.settings.users.values()]
         self.profile_menu.configure(values=labels or ["(no users in config)"])
         if self.profile is None or self.profile.sap_user not in self.settings.users:
@@ -739,6 +743,8 @@ class App(ctk.CTk):
         from batch_release.runner import file_requests
 
         self.stop_requested.clear()
+        start_logging(self.settings.results_dir,
+                      f"run: {len(todo)} request(s) in {mode} mode as {profile.label}")
         self._set_busy(True, "Opening Chrome…", running=True)
         self.progress.set(0)
         settings, excel_name, total = self.settings, self.excel_path.name, len(todo)
@@ -896,6 +902,32 @@ class App(ctk.CTk):
     def _log(self, text: str) -> None:
         self.log.insert("end", text.rstrip() + "\n")
         self.log.see("end")
+        logging.getLogger("batch_release.app").info(text.rstrip())
+
+    # One zip holding the run log, the website's messages, the journal, config.yaml and the latest
+    # result files — what to send when a run goes wrong.
+    def _save_diagnostics(self) -> None:
+        if not self.settings:
+            messagebox.showwarning("Not ready", "Open the settings first, so the app knows where its "
+                                                "results folder is.")
+            return
+        shots = messagebox.askyesnocancel(
+            "Save diagnostics",
+            "This collects the run log, the website's own messages, the submissions journal, your "
+            "config.yaml and the latest result files into one zip you can send on.\n\n"
+            "Include the screenshots as well? They show far more about what went wrong, but the ones "
+            "taken during login show the ID number that was typed into the portal.")
+        if shots is None:
+            return
+        try:
+            path = collect_diagnostics(self.settings.results_dir, CONFIG_PATH, include_screenshots=shots)
+        except Exception as exc:
+            self._ui_error(traceback.format_exc())
+            messagebox.showerror("Could not save diagnostics", str(exc))
+            return
+        self._log(f"Diagnostics saved: {path}")
+        _open(path.parent)
+        messagebox.showinfo("Diagnostics saved", f"Send this file:\n\n{path}")
 
     def _failed(self, title: str, err: str) -> None:
         self._stop_progress()
@@ -983,9 +1015,13 @@ def _selftest() -> None:
     from batch_release.portal import browser_selftest
     try:
         _seed_config()
-        result = "OK: " + browser_selftest(load_settings(CONFIG_PATH))
+        settings = load_settings(CONFIG_PATH)
+        start_logging(settings.results_dir, "selftest")
+        result = "OK: " + browser_selftest(settings)
+        logging.getLogger("batch_release.app").info("selftest %s", result)
     except Exception:
         result = "FAILED:\n" + traceback.format_exc()
+        logging.getLogger("batch_release.app").error("selftest failed\n%s", traceback.format_exc())
     (PROJECT_ROOT / "selftest.txt").write_text(result, encoding="utf-8")
 
 

@@ -6,6 +6,7 @@ The portal moved to pharmaceuticalil.health.gov.il, so per request the app now:
   then walks the three steps of the wizard: batch details -> product details -> attachments + send.
 """
 import json
+import logging
 import re
 import shutil
 import time
@@ -15,11 +16,14 @@ from typing import Protocol
 
 from playwright.sync_api import BrowserContext, Locator, Page, sync_playwright
 
+from .applog import start_logging
 from .config import Settings, UserProfile
 from .credentials import Login
 from .folder_finder import MOH_SUB_DIR, confirmation_name
 from .planner import Request
 from .report import record_submission
+
+log = logging.getLogger(__name__)
 
 # How each element is found. Every entry is a list of candidates tried in order, so a tweak to one of
 # them still leaves the others. A candidate is a CSS/XPath selector, or is prefixed with
@@ -186,6 +190,8 @@ class Portal:
         self._login_sent = False             # כניסה already pressed: the code is on its way to the phone
 
     def __enter__(self) -> "Portal":
+        start_logging(self.settings.results_dir, f"browser session for {self.settings.portal_url}")
+        log.info("opening %s", self.settings.browser_channel)
         self._pw = sync_playwright().start()
         # A fresh, cookie-less session every run: the MOH login gateway gets stuck on stale session
         # cookies from an earlier run, and the code from the phone is needed each run anyway.
@@ -221,6 +227,7 @@ class Portal:
     def _log_site(self, text: str) -> None:
         req = self._current
         where = f"row {req.excel_row}, batch {req.batch}" if req else "login / between requests"
+        log.info("[%s] %s", where, text)
         try:
             self.settings.results_dir.mkdir(parents=True, exist_ok=True)
             with (self.settings.results_dir / SITE_LOG_NAME).open("a", encoding="utf-8") as f:
@@ -394,6 +401,8 @@ class Portal:
     # Fill the form for one request; send it only if mode allows
     def file_request(self, req: Request, mode: str, excel_name: str) -> None:
         page = self._page()
+        log.info("row %s, batch %s (%s), licence %s, %s file(s), mode %s", req.excel_row, req.batch,
+                 req.product, req.license, len(req.files), mode)
         if self.profile and req.decided_by != self.profile.sap_user:
             req.status, req.message = FAILED, f"blocked: row belongs to {req.decided_by}, not {self.profile.sap_user}"
             return
@@ -463,6 +472,7 @@ class Portal:
                 else "sent and confirmed, but no request number could be read — see the screenshot",
                 saved, _renamed_note(req), log_note) if m)
         except Exception as exc:  # one bad row must not stop the whole batch
+            log.exception("row %s, batch %s failed", req.excel_row, req.batch)
             shot = self._screenshot(req, "error")
             first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
             reason = first_line if isinstance(exc, SiteError) else f"{type(exc).__name__}: {first_line}"
@@ -471,6 +481,7 @@ class Portal:
                 reason += " | website said: " + " | ".join(unseen)
             req.status, req.message = FAILED, f"{reason} (screenshot: {shot.name})"
         finally:
+            log.info("row %s, batch %s -> %s | %s", req.excel_row, req.batch, req.status, req.message)
             self._current = None
 
     # Dump every input/button on the current page, used to calibrate the selectors
@@ -570,6 +581,7 @@ class Portal:
 
     # Press 'שלב הבא' and wait until the next step's own field is on screen
     def _next_step(self, expect_key: str, what: str) -> None:
+        log.info("שלב הבא: %s", what)
         self._click("next_step_button")
         self._page().wait_for_load_state("networkidle")
         if self._first_visible(expect_key, timeout_ms=15000) is None:
@@ -654,6 +666,7 @@ class Portal:
             else:
                 source = self._renamed_copy(path, name, req)
             req.upload_names.append(name if source == path else f"{path.name} -> {name}")
+            log.info("attaching %s", req.upload_names[-1])
 
             # The file input is hidden, so it is found without the on-screen check
             inputs = self._any_locator("file_input")
@@ -729,6 +742,7 @@ class Portal:
 
         page.on("response", on_response)
         try:
+            log.info("pressing שלח בקשה")
             self._click("submit_button")
             page.wait_for_load_state("networkidle")
             deadline = time.monotonic() + 30.0
@@ -743,6 +757,8 @@ class Portal:
                 if from_api:
                     return from_api, True
                 if time.monotonic() >= deadline:
+                    log.warning("no confirmation and no request number 30s after שלח בקשה; the portal "
+                                "answered: %s", " | ".join(replies[-3:])[:1000] or "nothing")
                     return "", False
                 time.sleep(0.5)
         finally:

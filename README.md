@@ -211,6 +211,22 @@ This creates `test_data\s_drive\<user folder>\<PRODUCT> <batch> <dd.mm.yyyy> <de
 PDFs. The rows cycle through the attachment cases (MOH_SUB / replenish / report- / data logger / nothing), so
 `plan` shows each rule working.
 
+## When a run goes wrong
+
+Everything the app does is appended to `results\run.log`: which rows were filled, every step of the
+login, what the website said, what went up under which name, what the portal answered when the request
+was sent, and the full traceback of anything that failed. It is rotated at 2 MB and kept for three turns,
+so it is the history of the install rather than of one run.
+
+**Save diagnostics** (next to *Open results folder*) packs that log together with
+`website_messages.log`, `app_errors.log`, `submissions.jsonl`, your `config.yaml`, the three newest
+result workbooks and the 40 newest screenshots into one
+`results\diagnostics_<date>.zip` to send on. It asks first whether to include the screenshots: they say
+far more about what went wrong, but the ones taken during login show the ID number that was typed.
+
+Nothing in the bundle holds a password or a year of birth — the saved login lives in Windows Credential
+Manager, which the app never writes to a file.
+
 ## Calibrating the form (first run)
 
 The form fields are located by their Hebrew labels, a best guess made from a screenshot. If a field
