@@ -85,19 +85,12 @@ class GuiPrompts:
         self.app.call(self.app.hide_banner)
         return self._answer or ""
 
-    def wait_for_login(self, retry: bool) -> None:
-        if retry:
-            self._ask("Not logged in yet",
-                      "Finish logging in and wait for the portal home page with its tabs, then click again.",
-                      [("I'm logged in", "ok")])
-        elif self.app.login_saved:
-            self._ask("Enter the code from your phone",
-                      "Your ID number and year of birth were filled in Chrome. Type the code sent to your phone "
-                      "there, wait for the portal home page, then click:", [("I'm logged in", "ok")])
-        else:
-            self._ask("Log in to the MOH portal",
-                      "Log in in the Chrome window: ID number and year of birth, then the code sent to your "
-                      "phone. When you see the portal home page, click:", [("I'm logged in", "ok")])
+    # The portal says what it has already done and what is left; the banner passes it straight on
+    def wait_for_login(self, note: str) -> None:
+        title = ("Enter the code from your phone" if "code sent to your phone" in note
+                 else "Log in to the MOH portal")
+        self._ask(title, note + " When the portal home page with its tabs is open, click:",
+                  [("I'm logged in", "ok")])
 
     def confirm_send(self, req: Request) -> bool:
         return self._ask(f"Send batch {req.batch}?",

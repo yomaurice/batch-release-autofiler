@@ -31,6 +31,13 @@ DEFAULT_SELECTORS: dict[str, list[str]] = {
     "login_id": ['input[aria-label="תעודת זהות"]', "label:תעודת זהות"],
     "login_birth_year": ['input[aria-label="שנת לידה"]', "label:שנת לידה"],
     "login_submit": ["button:כניסה"],
+    # The portal's own 'לאיזה מוסד להתחבר?' page, shown after the code. Four institutes or more are a
+    # search box (type, then pick from the list); fewer are radio buttons. 'אישור' confirms either.
+    "institute_question": ["text:לאיזה מוסד", "text:בחירת מוסד", "text:החלפת מוסד"],
+    "institute_none": ["text:אינך משויך לאף מוסד"],
+    "institute_search": ['input[placeholder*="חיפוש מוסד"]', "label:חיפוש מוסד", "moh-select input"],
+    "institute_radio": ["mat-radio-button", "moh-radiobutton-group label"],
+    "institute_submit": ["button:אישור", "moh-submit-button button"],
     # Portal home: the tab strip, the two dropdowns inside the tab, and the button that opens the form
     "batch_tab": ["role:tab=אצווה", "exact:אצווה"],
     "dropdown": ["mat-select", "[role=combobox]"],
@@ -122,8 +129,9 @@ class IdentityMismatch(RuntimeError):
 class Prompts(Protocol):
     """How the portal talks to you: the terminal (ConsolePrompts) or the desktop UI."""
 
-    # Block until you say you are logged in; 'retry' is True after a failed attempt
-    def wait_for_login(self, retry: bool) -> None: ...
+    # Block until you say you are logged in. `note` says what the app has already done for you and
+    # what is left to do on the page it is looking at.
+    def wait_for_login(self, note: str) -> None: ...
 
     # Ask whether to send the filled form for this request
     def confirm_send(self, req: Request) -> bool: ...
@@ -132,12 +140,8 @@ class Prompts(Protocol):
 class ConsolePrompts:
     """Terminal version of the prompts, used by run.py."""
 
-    def wait_for_login(self, retry: bool) -> None:
-        if retry:
-            print("    Could not reach the 'אצווה' tab yet (still logging in, or selectors need "
-                  "calibrating — see README).")
-        else:
-            print("\n>>> Log in in the browser window: ID number + year of birth, then the code sent to your phone.")
+    def wait_for_login(self, note: str) -> None:
+        print(f"\n>>> {note}")
         input(">>> Press Enter here once the portal home page with its tabs is open... ")
 
     def confirm_send(self, req: Request) -> bool:
@@ -179,6 +183,7 @@ class Portal:
         self.page: Page | None = None
         self.popups: list[str] = []          # website popups seen since the current request started
         self._current: Request | None = None
+        self._login_sent = False             # כניסה already pressed: the code is on its way to the phone
 
     def __enter__(self) -> "Portal":
         self._pw = sync_playwright().start()
@@ -194,17 +199,26 @@ class Portal:
         self.page.on("dialog", self._on_browser_dialog)
         return self
 
+    # Each step on its own: closing the Chrome window by hand makes the first of them throw, and
+    # skipping the rest would leave the Playwright driver running — the next run in the same app
+    # session would then never get its browser.
     def __exit__(self, *exc: object) -> None:
-        if self.context:
-            self.context.close()
-        if self._browser:
-            self._browser.close()
-        if self._pw:
-            self._pw.stop()
+        for shut in (self.context, self._browser, self._pw):
+            if shut is None:
+                continue
+            try:
+                (shut.stop if hasattr(shut, "stop") else shut.close)()
+            except Exception:
+                pass
 
     # Every website popup is written to results/website_messages.log and kept for the current request
     def _on_popup(self, text: str) -> None:
         self.popups.append(text)
+        self._log_site(text)
+
+    # One line in results/website_messages.log: the website's popups, and the steps the app takes while
+    # logging in — so a login that goes nowhere leaves a record of what was on the screen.
+    def _log_site(self, text: str) -> None:
         req = self._current
         where = f"row {req.excel_row}, batch {req.batch}" if req else "login / between requests"
         try:
@@ -240,33 +254,125 @@ class Portal:
             return
         self.popups = [t for t in self.popups if not KEEP_ALIVE_RE.search(t)]
 
-    # Open the portal, pre-fill the ID number + year of birth if saved, and wait until you have entered
-    # the code sent to your phone. Then check the portal greeting names the person this run files for.
+    # Open the portal and work through the login, one page at a time: the ID number and year of birth
+    # are filled in and sent, you type the code from your phone, and the app answers the portal's
+    # 'which institute?' page. Returns once the home page is open and its greeting names the right person.
     def wait_for_login(self) -> None:
         self._page().goto(self.settings.portal_url)
-        if self.login:
-            self._prefill_login(self.login)
-        retry = False
         while True:
-            self.prompts.wait_for_login(retry)
-            if self._home_ready(timeout_ms=8000):
+            done, note = self._login_step()
+            if done:
                 self._verify_identity()
                 return
-            retry = True
+            self._screenshot_login()
+            self.prompts.wait_for_login(note)
+
+    # Do whatever the app can on whatever login page is in front of it, and say what is left for you to
+    # do. Called again each time you say you are done, so every page is handled as it turns up.
+    def _login_step(self) -> tuple[bool, str]:
+        if self._home_ready(timeout_ms=2500):
+            return True, ""
+        if self._choose_institute():
+            if self._home_ready(timeout_ms=20000):
+                return True, ""
+            return False, (f"'{self.settings.institute_option}' was chosen as the institute, but the "
+                           "portal home page with its tabs has not come up yet")
+        if self._submit_login():
+            return False, ("Your ID number and year of birth were filled in and 'כניסה' pressed. Type "
+                           "the code sent to your phone in the Chrome window.")
+        said = self._recent_site_messages()
+        return False, ("Log in in the Chrome window: ID number and year of birth, then the code sent to "
+                       "your phone." + (f" The website says: {said}" if said else ""))
 
     # Type the saved ID number and year of birth on the MOH identification page and press כניסה.
-    # The code sent to the phone is typed by you on the screen after it.
-    def _prefill_login(self, login: Login) -> None:
-        id_box = self._first_visible("login_id", timeout_ms=20000)
-        if id_box is None:
-            return  # login page did not appear (already logged in, or layout changed) — log in by hand
-        id_box.fill(login.id_number)
+    # Only ever on an empty form: pressing it again sends a new code and voids the one you were sent.
+    def _submit_login(self) -> bool:
+        if not self.login:
+            return False
+        box = self._first_visible("login_id", timeout_ms=0 if self._login_sent else 20000)
+        if box is None:
+            return False      # not the ID page (the code step, or a layout we do not know) — over to you
+        if self._login_sent and (_value_of(box) or "").strip():
+            return False      # still filled in: כניסה was already pressed and the code is on its way
+        box.fill(self.login.id_number)
         year = self._first_visible("login_birth_year", timeout_ms=5000)
         if year is not None:
-            year.fill(login.birth_year)
+            year.fill(self.login.birth_year)
         submit = self._first_visible("login_submit", timeout_ms=5000)
-        if submit is not None:
-            submit.click()
+        if submit is None:
+            return False
+        submit.click()
+        self._login_sent = True
+        self._log_site("the app filled in the ID number and year of birth and pressed כניסה")
+        return True
+
+    # The portal asks which institute you are filing for before it shows its tabs. A browser you have
+    # answered it in before remembers the answer — which is why it does not come up when you open the
+    # portal yourself — but the app starts a clean browser every run, so it answers the question itself.
+    # Returns True when it answered it, False when that page is not the one on screen.
+    def _choose_institute(self) -> bool:
+        if self._first_visible("institute_question", timeout_ms=0) is None:
+            return False
+        wanted = self.settings.institute_option
+        if self._first_visible("institute_none", timeout_ms=0) is not None:
+            raise RuntimeError("the portal says this account is attached to no institute ('אינך משויך "
+                               f"לאף מוסד'), so it cannot file for '{wanted}'")
+        self._log_site(f"the portal asked which institute to use; choosing '{wanted}'")
+        if not (self._pick_institute_radio(wanted) or self._pick_institute_from_list(wanted)
+                or self._pick_institute_from_dropdown(wanted)):
+            raise RuntimeError(f"could not choose '{wanted}' on the portal's 'לאיזה מוסד להתחבר?' page — "
+                               "choose it yourself in the Chrome window, then say you are logged in")
+        self._click("institute_submit")
+        self._page().wait_for_load_state("networkidle")
+        self._log_site(f"institute '{wanted}' confirmed with אישור")
+        return True
+
+    # Up to three institutes are offered as radio buttons
+    def _pick_institute_radio(self, wanted: str) -> bool:
+        hit = _best_match(self._locate_all("institute_radio"), wanted)
+        if hit is None:
+            return False
+        hit.click()
+        self._page().wait_for_timeout(300)
+        return True
+
+    # Four or more are a search box: the list only appears once something is typed into it
+    def _pick_institute_from_list(self, wanted: str) -> bool:
+        box = self._first_visible("institute_search", timeout_ms=3000)
+        if box is None:
+            return False
+        box.click()
+        box.fill(wanted.split()[0] if wanted.split() else wanted)
+        self._page().wait_for_timeout(900)
+        hit = _best_match(self._locate_all("dropdown_option"), wanted)
+        if hit is None:
+            return False
+        hit.click()
+        self._page().wait_for_timeout(400)
+        return True
+
+    # Last resort: the same page drawn as an ordinary dropdown
+    def _pick_institute_from_dropdown(self, wanted: str) -> bool:
+        try:
+            self._choose_option(wanted, "institute")
+            return True
+        except Exception:
+            return False
+
+    # A picture of the login page the app is waiting on, so a login that goes nowhere leaves evidence
+    def _screenshot_login(self) -> None:
+        self.shots_dir.mkdir(parents=True, exist_ok=True)
+        path = self.shots_dir / f"{datetime.now():%Y%m%d_%H%M%S}_login.png"
+        try:
+            self._page().screenshot(path=str(path))
+            self._log_site(f"waiting for you at {self._page().url} (screenshot: {path.name})")
+        except Exception:
+            pass
+
+    # The last thing the website said during the login, to put in front of you with the prompt
+    def _recent_site_messages(self) -> str:
+        recent = [t for t in dict.fromkeys(self.popups) if not KEEP_ALIVE_RE.search(t)]
+        return " | ".join(recent[-2:])[:300]
 
     # Logged in and on the portal home page: the 'אצווה' tab is there to be clicked
     def _home_ready(self, timeout_ms: int) -> bool:
@@ -478,6 +584,8 @@ class Portal:
         page = self._page()
         page.goto(self.settings.portal_url)
         page.wait_for_load_state("networkidle")
+        if self._first_visible("batch_tab", timeout_ms=5000) is None:
+            self._choose_institute()    # a new session: the portal is asking for the institute again
         self._click("batch_tab")
         page.wait_for_timeout(500)
         self._choose_option(self.settings.unit_option, "unit")
@@ -737,6 +845,46 @@ def _as_candidates(overrides: dict[str, object]) -> dict[str, list[str]]:
     for key, value in (overrides or {}).items():
         out[key] = [str(v) for v in value] if isinstance(value, (list, tuple)) else [str(value)]
     return out
+
+
+# Letters and digits only, so a name written 'טבע תעשיות פרמצבטיות בעמ' still finds the portal's own
+# 'טבע תעשיות פרמצבטיות בע"מ'
+def _match_key(text: str) -> str:
+    return re.sub(r"[^0-9A-Za-zא-ת]+", "", text or "")
+
+
+# The option that matches `wanted` once punctuation is dropped. The same name exactly is always taken
+# first; failing that, one name has to contain the other and be most of it, so that 'טבע תעשיות
+# פרמצבטיות בע"מ - מפעל ירושלים' still counts and a bare 'טבע' does not.
+MATCH_OVERLAP = 0.6
+
+
+def _best_match(options: list[Locator], wanted: str) -> Locator | None:
+    target = _match_key(wanted)
+    if not target:
+        return None
+    best: tuple[int, Locator | None] = (0, None)
+    for option in options:
+        try:
+            key = _match_key(option.inner_text())
+        except Exception:
+            continue
+        if not key:
+            continue
+        if key == target:
+            return option
+        if (target in key or key in target) and len(key) > best[0] \
+                and min(len(key), len(target)) >= MATCH_OVERLAP * max(len(key), len(target)):
+            best = (len(key), option)
+    return best[1]
+
+
+# What is typed in a field right now; '' when it cannot be read (not an input, or gone from the page)
+def _value_of(box: Locator) -> str:
+    try:
+        return box.input_value()
+    except Exception:
+        return ""
 
 
 def _squash(text: str) -> str:

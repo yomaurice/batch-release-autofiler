@@ -8,6 +8,11 @@ batch_tab: אצווה
 unit_option: המכון לביקורת ותקינה
 request_type_option: אצווה לתכשיר רשום
 
+# After the code sent to your phone, the portal asks which institute you are filing for. A browser that
+# has answered it before remembers the answer, which is why you never see the question when you open the
+# portal yourself; the app starts a clean browser every run, so it answers it each time.
+institute_option: טבע תעשיות פרמצבטיות בעמ
+
 # Root holding one sub-folder per user, each containing '<PRODUCT> <batch> <dd.mm.yyyy> <delivery>' folders.
 # Work PC:  S:\Batch ready for release\AA Pending QP Release\AA RELEASED & BEFORE MOH PORTAL
 # Testing:  test_data/s_drive  (built by: python tools/make_test_tree.py <export.xlsx>)

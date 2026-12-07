@@ -4,8 +4,9 @@ Files monthly **הודעת שחרור אצווה לתכשיר רשום** request
 (`pharmaceuticalil.health.gov.il`) from the SAP inspection-lot export.
 
 You log in yourself in a normal browser window: your **ID number and year of birth** are filled in for you,
-and you type the code sent to your phone. The script then fills one form per Excel row, attaches that
-batch's documents and, depending on the mode, sends it.
+you type the code sent to your phone, and the app answers the portal's **לאיזה מוסד להתחבר?** page with
+**טבע תעשיות פרמצבטיות בע"מ**. The script then fills one form per Excel row, attaches that batch's
+documents and, depending on the mode, sends it.
 
 ## The portal, step by step
 
@@ -20,6 +21,24 @@ and **אצווה לתכשיר רשום** in the two dropdowns, presses **להג�
 
 The tab and the two dropdown values are `batch_tab`, `unit_option` and `request_type_option` in
 `config.yaml`, in case the portal renames them.
+
+### Logging in
+
+The app works through the login one page at a time and tells you, in the yellow banner, what it has
+already done and what is left for you:
+
+| Page | What happens |
+|---|---|
+| תעודת זהות + שנת לידה | filled in from the saved login, then **כניסה**. Only ever on an empty form — pressing it again would send a new code and void the one you were sent |
+| the code from your phone | yours to type; the app cannot read it |
+| לאיזה מוסד להתחבר? | answered with `institute_option` from `config.yaml` — a search box when there are four institutes or more, radio buttons when there are fewer, then **אישור** |
+
+You see the institute question in the app but not when you open the portal yourself, because your own
+browser remembers the answer and the app starts a clean one every run.
+
+Every page the app waits on is saved as a `..._login.png` screenshot in `results\screenshots\`, and each
+step is written to `results\website_messages.log` — so a login that goes nowhere leaves a record of what
+was actually on the screen.
 
 ## What it does per row
 
@@ -168,7 +187,7 @@ Double-click **`start.bat`**. The first time, it sets up Python packages, which 
    only *Send all* once things are stable).
 3. **Start**. This files every Ready row, or only the rows you selected (Ctrl/Shift-click). Chrome opens.
    Your ID number and year of birth are filled in if saved. Type the code sent to your phone, then click
-   **I'm logged in** in the yellow banner. In *ask* mode the banner shows
+   **I'm logged in** in the yellow banner; the app then answers the institute page itself. In *ask* mode the banner shows
    **Send it / Don't send** for each filled form. **Stop** finishes the current request and stops.
    Each row ends as **Sent**, **Filled (dry run)**, **Not confirmed**, **Failed** or **Not sent**.
    **Not confirmed** is the one that needs a person: look in the portal whether that batch arrived.

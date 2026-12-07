@@ -34,6 +34,11 @@ DEFAULT_BATCH_TAB = "אצווה"
 DEFAULT_UNIT_OPTION = "המכון לביקורת ותקינה"
 DEFAULT_REQUEST_TYPE_OPTION = "אצווה לתכשיר רשום"
 
+# After the code sent to the phone, the portal asks which institute you are filing for ('לאיזה מוסד
+# להתחבר?'). A browser that has answered it before remembers the answer, which is why it does not come up
+# when you open the portal yourself; the app starts a clean browser every run, so it always does.
+DEFAULT_INSTITUTE_OPTION = "טבע תעשיות פרמצבטיות בעמ"
+
 # What the portal's own uploader accepts as an attachment file name (read from its settings):
 # Hebrew or English letters, digits, space and  ) ( . _ -  , at most 100 characters. A file whose name
 # breaks this is uploaded under a generated name instead — see portal.portal_file_name.
@@ -67,6 +72,7 @@ class Settings:
     batch_tab: str = DEFAULT_BATCH_TAB
     unit_option: str = DEFAULT_UNIT_OPTION
     request_type_option: str = DEFAULT_REQUEST_TYPE_OPTION
+    institute_option: str = DEFAULT_INSTITUTE_OPTION
     upload_name_pattern: str = DEFAULT_UPLOAD_NAME_PATTERN
     modes: tuple[str, ...] = MODES   # modes offered in the app (e.g. only 'auto' once things are stable)
     default_mode: str = "dry-run"    # mode selected when the app opens; always one of `modes`
@@ -89,6 +95,7 @@ def load_settings(path: Path) -> Settings:
         batch_tab=str(raw.get("batch_tab") or DEFAULT_BATCH_TAB),
         unit_option=str(raw.get("unit_option") or DEFAULT_UNIT_OPTION),
         request_type_option=str(raw.get("request_type_option") or DEFAULT_REQUEST_TYPE_OPTION),
+        institute_option=str(raw.get("institute_option") or DEFAULT_INSTITUTE_OPTION),
         upload_name_pattern=str(raw.get("upload_name_pattern") or DEFAULT_UPLOAD_NAME_PATTERN),
         **_modes(raw),
     )
